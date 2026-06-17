@@ -180,7 +180,7 @@ jobs:
           REVIEWERS: ${{ steps.payload.outputs.reviewers }}
         run: |
           set -euo pipefail
-          args=(pr create --base "$BASE_REF" --head "$BRANCH" --title "$TITLE" --body "$BODY")
+          args=(--base "$BASE_REF" --head "$BRANCH" --title "$TITLE" --body "$BODY")
           if [ -n "$REVIEWERS" ]; then
             IFS=',' read -ra reviewer_list <<< "$REVIEWERS"
             for reviewer in "${reviewer_list[@]}"; do

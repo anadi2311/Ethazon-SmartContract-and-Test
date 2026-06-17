@@ -1,0 +1,191 @@
+name: Centaur open PR
+
+# Local Centaur spike target (anadi2311/Ethazon-SmartContract-and-Test).
+# Merge this file to default branch (master) before repository_dispatch works.
+on:
+  repository_dispatch:
+    types: [centaur-open-pr]
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch name (must start with centaur/)
+        required: true
+        type: string
+      title:
+        description: PR title and commit subject
+        required: true
+        type: string
+      body:
+        description: PR body (markdown)
+        required: true
+        type: string
+      files:
+        description: >-
+          JSON array of {"path":"relative/path","content_base64":"..."}.
+          Optional "deleted":"true" removes a file.
+        required: true
+        type: string
+      reviewers:
+        description: Comma-separated GitHub usernames (optional)
+        required: false
+        default: ""
+        type: string
+      base_ref:
+        description: Base branch to branch from and target for the PR
+        required: false
+        default: master
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: centaur-open-pr-${{ github.event.client_payload.branch || inputs.branch }}
+  cancel-in-progress: false
+
+jobs:
+  open-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve payload
+        id: payload
+        env:
+          DISPATCH_BRANCH: ${{ github.event.client_payload.branch }}
+          DISPATCH_TITLE: ${{ github.event.client_payload.title }}
+          DISPATCH_BODY: ${{ github.event.client_payload.body }}
+          DISPATCH_FILES: ${{ github.event.client_payload.files }}
+          DISPATCH_REVIEWERS: ${{ github.event.client_payload.reviewers }}
+          DISPATCH_BASE_REF: ${{ github.event.client_payload.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            branch="${{ inputs.branch }}"
+            title="${{ inputs.title }}"
+            body="${{ inputs.body }}"
+            files='${{ inputs.files }}'
+            reviewers="${{ inputs.reviewers }}"
+            base_ref="${{ inputs.base_ref }}"
+          else
+            branch="$DISPATCH_BRANCH"
+            title="$DISPATCH_TITLE"
+            body="$DISPATCH_BODY"
+            files="$DISPATCH_FILES"
+            reviewers="${DISPATCH_REVIEWERS:-}"
+            base_ref="${DISPATCH_BASE_REF:-master}"
+          fi
+
+          for var in branch title body files; do
+            if [ -z "${!var}" ]; then
+              echo "Missing required field: $var" >&2
+              exit 1
+            fi
+          done
+
+          if [[ ! "$branch" =~ ^centaur/ ]]; then
+            echo "Branch must start with centaur/ (got: $branch)" >&2
+            exit 1
+          fi
+
+          files_normalized="$(printf '%s' "$files" | jq -c 'if type == "string" then fromjson else . end')"
+          if ! printf '%s' "$files_normalized" | jq -e 'type == "array" and length > 0' >/dev/null 2>&1; then
+            echo "files must be a non-empty JSON array" >&2
+            exit 1
+          fi
+
+          {
+            echo "branch<<EOF"
+            echo "$branch"
+            echo "EOF"
+            echo "title<<EOF"
+            echo "$title"
+            echo "EOF"
+            echo "body<<EOF"
+            echo "$body"
+            echo "EOF"
+            echo "files<<EOF"
+            printf '%s' "$files_normalized" | jq -c .
+            echo "EOF"
+            echo "reviewers=$reviewers"
+            echo "base_ref=$base_ref"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          fetch-depth: 0
+          ref: ${{ steps.payload.outputs.base_ref }}
+
+      - name: Create branch and apply files
+        env:
+          BRANCH: ${{ steps.payload.outputs.branch }}
+          FILES_JSON: ${{ steps.payload.outputs.files }}
+        run: |
+          set -euo pipefail
+          git checkout -b "$BRANCH"
+
+          mapfile -t file_entries < <(printf '%s' "$FILES_JSON" | jq -c '.[]')
+          for entry in "${file_entries[@]}"; do
+            path="$(printf '%s' "$entry" | jq -r '.path')"
+            deleted="$(printf '%s' "$entry" | jq -r '.deleted // "false"')"
+
+            if [[ -z "$path" || "$path" == "null" ]]; then
+              echo "Each file entry needs a path" >&2
+              exit 1
+            fi
+            if [[ "$path" == /* || "$path" == *".."* ]]; then
+              echo "Invalid path: $path" >&2
+              exit 1
+            fi
+            if [[ "$path" == .github/workflows/* ]]; then
+              echo "Refusing to modify workflow files via Centaur dispatch: $path" >&2
+              exit 1
+            fi
+
+            if [[ "$deleted" == "true" ]]; then
+              git rm -f --ignore-unmatch "$path" || rm -f "$path"
+              continue
+            fi
+
+            content_b64="$(printf '%s' "$entry" | jq -r '.content_base64 // empty')"
+            if [[ -z "$content_b64" ]]; then
+              echo "Missing content_base64 for $path" >&2
+              exit 1
+            fi
+
+            mkdir -p "$(dirname "$path")"
+            printf '%s' "$content_b64" | base64 -d > "$path"
+          done
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit after applying files" >&2
+            exit 1
+          fi
+
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "${{ steps.payload.outputs.title }}"
+
+      - name: Push branch
+        run: git push origin "${{ steps.payload.outputs.branch }}"
+
+      - name: Open pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.payload.outputs.branch }}
+          BASE_REF: ${{ steps.payload.outputs.base_ref }}
+          TITLE: ${{ steps.payload.outputs.title }}
+          BODY: ${{ steps.payload.outputs.body }}
+          REVIEWERS: ${{ steps.payload.outputs.reviewers }}
+        run: |
+          set -euo pipefail
+          args=(pr create --base "$BASE_REF" --head "$BRANCH" --title "$TITLE" --body "$BODY")
+          if [ -n "$REVIEWERS" ]; then
+            IFS=',' read -ra reviewer_list <<< "$REVIEWERS"
+            for reviewer in "${reviewer_list[@]}"; do
+              reviewer="$(echo "$reviewer" | xargs)"
+              [ -n "$reviewer" ] && args+=(--reviewer "$reviewer")
+            done
+          fi
+          gh pr create "${args[@]}"
